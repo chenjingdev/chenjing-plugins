@@ -37,6 +37,10 @@ RFP를 받은 수행사처럼 일하는 바이브 코딩 플러그인. 사용자
 
 중간에 멈춰도 명세의 `status`(draft → approved → building → verifying → done)를 보고 이어 한다.
 
+## 0.9.1에서 바뀐 것
+
+pact와 상관없는 호출에서는 훅이 node를 띄우지 않는다. 훅 명령이 `hooks/guard.sh`를 먼저 거쳐 가르고, 판정은 전처럼 `hooks/guard.mjs`가 한다. 가르는 조건과 넘기는 길은 아래 "훅" 칸에 있다.
+
 ## 0.9.0에서 바뀐 것
 
 같은 과제를 네 방식으로 16번 돌려 눈가림으로 견준 결과(`docs/evidence/2026-11-14/`)대로 단계를 덜고 고쳤다. 고친 판을 다시 견준 결과는 `docs/evidence/2026-11-16/`에 있다.
@@ -154,7 +158,7 @@ node <pact>/scripts/verification.mjs finish <명세> <프로젝트>             
 
 ## 훅
 
-`hooks/hooks.json`이 PreToolUse와 SubagentStop에 훅 하나(`hooks/guard.mjs`)를 건다. 명령 줄은 `hooks/guard.sh`를 거친다(0.9.1). 입력 글에 `pact`·`.mjs`·`SendMessage`·`\u`가 하나도 없는 한 줄 JSON이면 node를 띄우지 않고 끝내고, 그 밖에는 받은 입력을 그대로 guard.mjs에 넘긴다. 훅 명령이 셸 문법이라 Windows에서는 Git Bash가 있어야 돈다. 플러그인 훅은 pact를 쓰지 않는 대화에서도 도는 터라, `.pact/`를 만지지도 않고 pact 에이전트나 스크립트도 아닌 호출은 아무것도 읽지 않고 바로 통과시킨다(메인 세션이 agent id 꼴 `to`로 보내는 SendMessage만 예외다. 받는 쪽이 reviewer인지 `log/`를 읽어 본다).
+`hooks/hooks.json`이 PreToolUse와 SubagentStop에 훅 하나(`hooks/guard.mjs`)를 건다. 명령 줄은 `hooks/guard.sh`를 거친다(0.9.1). 입력 글에 `pact`·`.mjs`·`SendMessage`·`\u`가 하나도 없는 한 줄 JSON이면 node를 띄우지 않고 끝내고, 그 밖에는 받은 입력을 그대로 guard.mjs에 넘긴다. 입력이 64KB 이상이거나 셸이 읽는 양을 끊지 못하면(bash · zsh가 아닌 dash 등) 가르지 않고 바로 넘긴다. 훅 명령이 셸 문법이라 Windows에서는 Git Bash가 있어야 돈다. 플러그인 훅은 pact를 쓰지 않는 대화에서도 도는 터라, `.pact/`를 만지지도 않고 pact 에이전트나 스크립트도 아닌 호출은 아무것도 읽지 않고 바로 통과시킨다(메인 세션이 agent id 꼴 `to`로 보내는 SendMessage만 예외다. 받는 쪽이 reviewer인지 `log/`를 읽어 본다).
 
 - PreToolUse: 메인 세션이 `pact:worker`를 부를 때 작업 지시의 판(`맥락` 칸의 run-dir)에 승인·위임 기록이 없거나 승인 뒤 `[사용자]` 줄이 바뀌었으면 막는다(옛 판은 통과). 지시문에서 판을 못 찾으면 "맥락 칸에 run-dir과 작업 번호를 넣는다"로 막는다. 위임 기록이면 지금 명세의 위험 항목과 인용을 다시 본다. 하위 에이전트가 Bash로 `spec.mjs approve`·`delegate`·`set-status`를 부르면 막고, 메인 세션도 approve·delegate 앞에 환경 변수(`HOME=`, `CLAUDE_CODE_SESSION_ID=`, `CLAUDE_CONFIG_DIR=` 등)를 덮어쓰면 막는다. 막을 때는 까닭과 대신 할 일을 한 줄로 알린다.
 - PreToolUse(결과 잠금): 실행 폴더 바로 밑의 파일은 정해진 쪽만 쓴다. `results.json`·`results-round*.json`은 `pact:verifier`만, `verification.json`은 `verification.mjs snapshot`만, `approvals.jsonl`과 `log/` 밑은 훅과 pact 스크립트만 쓴다. 메인 세션과 다른 하위 에이전트가 Edit·Write·MultiEdit·NotebookEdit로 쓰거나 Bash로 쓰면(`>`·`>>`·`tee`·`sed -i`·`perl -i`, `cp`·`mv`·`rm`·`truncate`·`touch`의 대상, `python -c`·`node -e`·heredoc 한 줄 스크립트의 `open(…, 'w')`·`writeFileSync` 같은 쓰기) 막고, 까닭과 대신 할 일을 한 줄로 알린다. 읽기(`cat`·`jq`·`grep`)와 pact 스크립트 호출은 막지 않는다. `<run-dir>/wt/` 밑, `summary.json`·`report.html`·`shots/`·`plan.md`·`tasks/`·`scratch/`, 그리고 명세(`.pact/<run-id>/spec.md`)가 없는 폴더는 대상이 아니다. 옛 판도 똑같이 건다. 이름은 대소문자를 가리지 않고 본다(이 컴퓨터의 파일 시스템이 가리지 않는다). 훅이 못 보는 길도 있다: 변수로 만든 경로, 파일에 적어 둔 스크립트, MCP 도구(메인 세션도 CUA의 `js`로 `fs.writeFileSync`를 불러 실행 폴더에 쓸 수 있고, MCP 도구는 `hooks.json`의 matcher에 없다). 그 길로 `results.json`을 바꾸면 완료 검사의 지문 비교가 막는다. `approvals.jsonl`·`verification.json`·`log/`는 지문이 지키지 않는다(아래 한계).
