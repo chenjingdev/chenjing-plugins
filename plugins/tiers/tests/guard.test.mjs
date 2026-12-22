@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readdirSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readdirSync, readFileSync, rmSync, existsSync, cpSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -499,16 +499,17 @@ const PLUGIN = path.join(here, '..');
 const HOOKS = JSON.parse(readFileSync(path.join(PLUGIN, 'hooks', 'hooks.json'), 'utf8')).hooks;
 const commandOf = (event) => HOOKS[event][0].hooks[0].command;
 
-function both(event, input, { cfgText, env = {} } = {}) {
+function both(event, input, { cfgText, env = {}, sh = 'sh', timeout } = {}) {
   const d = mkdtempSync(path.join(tmpdir(), 'tiers-guard-'));
   if (cfgText !== undefined) writeFileSync(path.join(d, 'delegate.json'), cfgText);
   const opts = {
     input: typeof input === 'string' ? input : JSON.stringify(input),
     encoding: 'utf8',
     env: { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN, TIERS_DATA_DIR: d, TIERS_DELEGATE: '', ...env },
+    timeout,
   };
   const direct = spawnSync('node', [GUARD], opts);
-  const shell = spawnSync('sh', ['-c', commandOf(event)], opts);
+  const shell = spawnSync(sh, ['-c', commandOf(event)], opts);
   rmSync(d, { recursive: true, force: true });
   return { direct, shell };
 }
@@ -591,4 +592,50 @@ test('hooks.json: SubagentStop never takes the pre-check — off still closes a 
   const dir = path.join(first.dir, 'handoffs');
   const body = readFileSync(path.join(dir, readdirSync(dir)[0]), 'utf8');
   assert.match(body, /DONE — shell path/);
+});
+
+test('hooks.json: a 1MB or 5MB Write gets the answer guard.js gives, on or off, within half the hook timeout', () => {
+  const half = HOOKS.PreToolUse[0].hooks[0].timeout * 500;
+  const shells = ['sh', '/bin/bash', '/bin/zsh', '/bin/dash'].filter((sh) => sh === 'sh' || existsSync(sh));
+  for (const megabytes of [1, 5]) {
+    const input = main('Write', { file_path: '/proj/src/a.js', content: 'abcdefg '.repeat(megabytes * 125000) });
+    for (const sh of shells) {
+      for (const cfgText of ['{"enabled":true}', '{"enabled":false}']) {
+        const { direct, shell } = both('PreToolUse', input, { cfgText, sh, timeout: half });
+        const label = `${sh} ${megabytes}MB ${cfgText}`;
+        assert.equal(shell.status, 0, label);
+        assert.equal(shell.stdout, direct.stdout, label);
+        assert.equal(direct.stdout.includes('"deny"'), cfgText.includes('true'), label);
+      }
+    }
+  }
+});
+
+test('a checkout with core.autocrlf=true still gets a guard.sh the shell can run', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'tiers-crlf-'));
+  const source = path.join(root, 'source');
+  cpSync(path.join(PLUGIN, 'hooks'), path.join(source, 'plugins', 'tiers', 'hooks'), { recursive: true });
+  const attributes = path.join(PLUGIN, '..', '..', '.gitattributes');
+  if (existsSync(attributes)) cpSync(attributes, path.join(source, '.gitattributes'));
+  const git = (cwd, ...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.safecrlf=false', ...args], { cwd, encoding: 'utf8' });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  };
+  git(source, '-c', 'core.autocrlf=false', 'init', '-q');
+  git(source, '-c', 'core.autocrlf=false', 'add', '-A');
+  git(source, '-c', 'core.autocrlf=false', 'commit', '-q', '-m', 'x');
+  const checkout = path.join(root, 'checkout');
+  git(root, 'clone', '-q', '-c', 'core.autocrlf=true', source, checkout);
+  const plugin = path.join(checkout, 'plugins', 'tiers');
+  const crlfInJs = readFileSync(path.join(plugin, 'hooks', 'guard.js'), 'utf8').includes('\r\n');
+  const crInSh = readFileSync(path.join(plugin, 'hooks', 'guard.sh'), 'utf8').includes('\r');
+  const r = spawnSync('sh', ['-c', commandOf('PreToolUse')], {
+    input: JSON.stringify(main('Write', { file_path: '/proj/src/a.js', content: 'x'.repeat(400) })),
+    encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: plugin, TIERS_DATA_DIR: root, TIERS_DELEGATE: 'on' },
+  });
+  rmSync(root, { recursive: true, force: true });
+  assert.ok(crlfInJs, 'autocrlf must really have rewritten line endings');
+  assert.equal(crInSh, false, 'guard.sh must stay LF');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /"deny"/);
 });
