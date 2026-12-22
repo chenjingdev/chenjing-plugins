@@ -494,3 +494,101 @@ test('SessionStart: the TIERS_DELEGATE env switch governs it too', () => {
   assert.equal(r.out, null);
   assert.equal(r.status, 0);
 });
+
+const PLUGIN = path.join(here, '..');
+const HOOKS = JSON.parse(readFileSync(path.join(PLUGIN, 'hooks', 'hooks.json'), 'utf8')).hooks;
+const commandOf = (event) => HOOKS[event][0].hooks[0].command;
+
+function both(event, input, { cfgText, env = {} } = {}) {
+  const d = mkdtempSync(path.join(tmpdir(), 'tiers-guard-'));
+  if (cfgText !== undefined) writeFileSync(path.join(d, 'delegate.json'), cfgText);
+  const opts = {
+    input: typeof input === 'string' ? input : JSON.stringify(input),
+    encoding: 'utf8',
+    env: { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN, TIERS_DATA_DIR: d, TIERS_DELEGATE: '', ...env },
+  };
+  const direct = spawnSync('node', [GUARD], opts);
+  const shell = spawnSync('sh', ['-c', commandOf(event)], opts);
+  rmSync(d, { recursive: true, force: true });
+  return { direct, shell };
+}
+
+const CONFIG_TEXTS = [
+  undefined, '', 'not json', 'null', '[]', '{}',
+  '{"enabled":false}', '{"enabled": false}', '{\n  "model": "opus",\n  "enabled": false,\n  "log": true\n}\n',
+  '{"enabled":true}', '{"enabled": true}', '{"enabled" : false}', '{"enabled":\tfalse}', '{"enabled":\nfalse}',
+  '{"enabled":1}', '{"enabled":"yes"}', '{"enabled":null}', '{"enabled":0}', '{"enabled":""}',
+  '{"enforce":true}', '{"enforce":false}', '{"enabled":false,"enforce":true}',
+  '{"enabled":false,"enabled":true}', '{"enabled":true,"enabled":false}', '{"en\\u0061bled":true}',
+  '{"enabled":false,"x":{"enabled":true}}', '{"x":{"enabled":true}}', '{"note":"enabled","enabled":true}',
+  '{"enabled": false, "prose": [".md"], "note": "a \\\\ b"}', '{"enabled": falsey}', '{"Enabled":true,"enabled":false}',
+];
+
+test('hooks.json: the shell pre-check answers PreToolUse exactly as guard.js does, whatever delegate.json holds', () => {
+  const write = main('Write', { file_path: '/proj/src/a.js', content: 'x'.repeat(400) });
+  const others = [main('Bash', { command: 'ls -la' }), main('Agent', { subagent_type: 'general-purpose', prompt: 'do it' })];
+  let denied = 0;
+  for (const cfgText of CONFIG_TEXTS) {
+    for (const input of [write, ...(['{"enabled":false}', '{"enabled":true}', undefined].includes(cfgText) ? others : [])]) {
+      const { direct, shell } = both('PreToolUse', input, { cfgText });
+      assert.equal(shell.stdout, direct.stdout, `stdout differs for ${JSON.stringify(cfgText)} / ${input.tool_name}`);
+      assert.equal(shell.status, direct.status, `exit code differs for ${JSON.stringify(cfgText)} / ${input.tool_name}`);
+      if (direct.stdout.includes('"deny"')) denied += 1;
+    }
+  }
+  assert.ok(denied >= 5, `the table must reach the deny path often enough to mean something (got ${denied})`);
+});
+
+test('hooks.json: TIERS_DELEGATE and a missing data dir are left to guard.js to judge', () => {
+  const input = main('Write', { file_path: '/proj/src/a.js', content: 'x'.repeat(400) });
+  for (const value of ['on', '1', 'true', 'ON', ' on ', 'off', '0', 'false', 'maybe']) {
+    const cfgText = ['off', '0', 'false'].includes(value) ? '{"enabled":true}' : '{"enabled":false}';
+    const { direct, shell } = both('PreToolUse', input, { cfgText, env: { TIERS_DELEGATE: value } });
+    assert.equal(shell.stdout, direct.stdout, `TIERS_DELEGATE=${value} with ${cfgText}`);
+    assert.equal(shell.status, direct.status);
+  }
+  const home = mkdtempSync(path.join(tmpdir(), 'tiers-home-'));
+  const env = { TIERS_DATA_DIR: '', CLAUDE_PLUGIN_DATA: '', HOME: home };
+  const { direct, shell } = both('PreToolUse', input, { env });
+  rmSync(home, { recursive: true, force: true });
+  assert.equal(shell.stdout, direct.stdout);
+  assert.equal(shell.status, direct.status);
+});
+
+test('hooks.json: SessionStart goes through the same pre-check and says what guard.js says', () => {
+  const input = { hook_event_name: 'SessionStart', session_id: 's', cwd: '/proj', source: 'startup' };
+  for (const cfgText of [undefined, '{"enabled":false}', '{"enabled": false}', '{"enabled":true}', '{"enforce":true}', '{"enabled":false,"enabled":true}']) {
+    const { direct, shell } = both('SessionStart', input, { cfgText });
+    assert.equal(shell.stdout, direct.stdout, `stdout differs for ${JSON.stringify(cfgText)}`);
+    assert.equal(shell.status, direct.status);
+  }
+  const on = both('SessionStart', input, { cfgText: '{"enabled":true}' });
+  assert.match(on.shell.stdout, /additionalContext/);
+});
+
+test('hooks.json: with delegate off the pre-check answers without node; with it on node is needed', () => {
+  const input = main('Write', { file_path: '/proj/src/a.js', content: 'x'.repeat(400) });
+  const d = mkdtempSync(path.join(tmpdir(), 'tiers-guard-'));
+  const noNode = { input: JSON.stringify(input), encoding: 'utf8', env: { PATH: '/usr/bin:/bin', CLAUDE_PLUGIN_ROOT: PLUGIN, TIERS_DATA_DIR: d } };
+  assert.equal(spawnSync('/bin/sh', ['-c', 'command -v node'], noNode).status, 1, 'this PATH must not reach node');
+  const off = spawnSync('/bin/sh', ['-c', commandOf('PreToolUse')], noNode);
+  assert.equal(off.status, 0, off.stderr);
+  assert.equal(off.stdout, '');
+  writeFileSync(path.join(d, 'delegate.json'), '{"enabled":true}');
+  const on = spawnSync('/bin/sh', ['-c', commandOf('PreToolUse')], noNode);
+  rmSync(d, { recursive: true, force: true });
+  assert.equal(on.status, 127, 'on means guard.js must run, and here it cannot');
+});
+
+test('hooks.json: SubagentStop never takes the pre-check — off still closes a handoff out', () => {
+  const first = run(main('Agent', { subagent_type: 'tiers:worker', prompt: FULL_BRIEF }), { cfg: ON });
+  writeFileSync(path.join(first.dir, 'delegate.json'), JSON.stringify(OFF));
+  const stop = spawnSync('sh', ['-c', commandOf('SubagentStop')], {
+    input: JSON.stringify({ hook_event_name: 'SubagentStop', session_id: 'sess-1234-abcd', agent_id: 'a1', agent_type: 'tiers:worker', last_assistant_message: 'DONE — shell path' }),
+    encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN, TIERS_DATA_DIR: first.dir, TIERS_DELEGATE: '' },
+  });
+  assert.equal(stop.status, 0, stop.stderr);
+  const dir = path.join(first.dir, 'handoffs');
+  const body = readFileSync(path.join(dir, readdirSync(dir)[0]), 'utf8');
+  assert.match(body, /DONE — shell path/);
+});
