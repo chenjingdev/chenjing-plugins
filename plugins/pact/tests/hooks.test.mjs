@@ -114,7 +114,7 @@ function busyWorld() {
 
 // ---------- hooks.json ----------
 
-test('hooks.json hangs one script on PreToolUse and SubagentStop through ${CLAUDE_PLUGIN_ROOT}', () => {
+test('hooks.json hangs one command on PreToolUse and SubagentStop through ${CLAUDE_PLUGIN_ROOT}', () => {
   const cfg = JSON.parse(readFileSync(path.join(ROOT, 'hooks', 'hooks.json'), 'utf8'));
   assert.deepEqual(Object.keys(cfg.hooks).sort(), ['PreToolUse', 'SubagentStop']);
   assert.equal(cfg.hooks.PreToolUse.length, 1);
@@ -126,10 +126,9 @@ test('hooks.json hangs one script on PreToolUse and SubagentStop through ${CLAUD
     assert.equal(hook.type, 'command');
     assert.ok(hook.timeout > 0, 'timeout이 있다');
   }
-  assert.equal(new Set(hooks.map((h) => h.command)).size, 1, '훅 스크립트는 하나다');
-  const m = /^node "\$\{CLAUDE_PLUGIN_ROOT\}\/(hooks\/[^"]+)"$/.exec(hooks[0].command);
-  assert.ok(m, hooks[0].command);
-  assert.ok(existsSync(path.join(ROOT, m[1])), `${m[1]}가 있다`);
+  assert.equal(new Set(hooks.map((h) => h.command)).size, 1, '훅 명령은 하나다');
+  assert.equal(hooks[0].command, 'PACT_HOOKS="${CLAUDE_PLUGIN_ROOT}/hooks"; . "$PACT_HOOKS/guard.sh"');
+  for (const file of ['guard.sh', 'guard.mjs']) assert.ok(existsSync(path.join(ROOT, 'hooks', file)), `hooks/${file}가 있다`);
 });
 
 test('the command line in hooks.json, run by a shell with ${CLAUDE_PLUGIN_ROOT} set, actually runs the hook', () => {
@@ -1614,4 +1613,93 @@ test('without CLAUDE_PLUGIN_DATA the error log goes to ~/.claude/plugins/data/pa
   const file = path.join(w.home, '.claude', 'plugins', 'data', 'pact-chenjing-plugins', 'hook-error.log');
   assert.equal(readFileSync(file, 'utf8').split('\n').filter(Boolean).length, 1);
   assert.equal(existsSync(w.data), false);
+});
+
+// ---------- guard.sh: node를 띄우기 전에 셸이 먼저 가른다 ----------
+
+const HOOK_COMMAND = JSON.parse(readFileSync(path.join(ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks.PreToolUse[0].hooks[0].command;
+const rawOf = (input) => (typeof input === 'string' ? input : JSON.stringify(input));
+
+// 같은 입력을 guard.mjs에 바로 넣은 것과 hooks.json의 명령 줄로 넣은 것. 놀이터는 따로 써서 한쪽이 남긴 파일이 다른 쪽에 보이지 않는다.
+function sameBothWays(build, label) {
+  const results = [HOOK, null].map((direct) => {
+    const w = busyWorld();
+    w.n = 0;
+    const opts = { input: rawOf(build(w)), encoding: 'utf8', cwd: w.root, env: { ...baseEnv(w), CLAUDE_PLUGIN_ROOT: ROOT } };
+    const r = direct ? spawnSync(process.execPath, [direct], opts) : spawnSync('sh', ['-c', HOOK_COMMAND], opts);
+    const plain = (text) => text.split(w.root).join('<root>');
+    return { status: r.status, stdout: plain(r.stdout), stderr: r.stderr, errors: errorLines(w).length, files: tree(w.project).map((line) => line.split(':')[0]) };
+  });
+  assert.deepEqual(results[1], results[0], label);
+  return results[0];
+}
+
+test('the shell pre-check in hooks.json answers every kind of call exactly as guard.mjs does', () => {
+  const pre = (tool_name, tool_input, extra = {}) => (w) => ({ hook_event_name: 'PreToolUse', session_id: 's', cwd: w.project, tool_name, tool_input: typeof tool_input === 'function' ? tool_input(w) : tool_input, ...extra });
+  const lockedWrite = (w) => ({ hook_event_name: 'PreToolUse', session_id: 's', cwd: w.project, tool_name: 'Write', tool_input: { file_path: path.join(w.run, 'results.json'), content: '{}' } });
+  const cases = {
+    '상관없는 Bash': pre('Bash', { command: 'ls -la && git status' }),
+    '상관없는 Edit': pre('Edit', { file_path: '/p/src/a.js', old_string: 'a', new_string: 'b' }),
+    '하위 에이전트의 approve': pre('Bash', { command: ['node', '/x/pact/scripts/spec.mjs', 'approve', 'a.md'].join(' ') }, { agent_id: 'a1', agent_type: 'pact:worker' }),
+    '환경 변수를 덮어쓴 approve': pre('Bash', { command: ['HOME=/tmp/x', 'node', 'scripts/spec.mjs', 'approve', 'a.md'].join(' ') }),
+    'scripts 없이 부른 spec.mjs': pre('Bash', { command: ['cd /x &&', 'spec.mjs', 'delegate', 'a.md'].join(' ') }, { agent_id: 'a1', agent_type: 'general-purpose' }),
+    '대문자로 쓴 .PACT 결과 파일': pre('Bash', (w) => ({ command: `echo '{}' > ${w.run.replace('.pact', '.PACT')}/results.json` })),
+    '잠긴 결과 파일 Write': lockedWrite,
+    '잠긴 기록 Edit': pre('Edit', (w) => ({ file_path: path.join(w.run, 'log', 'subagents.jsonl'), old_string: 'a', new_string: 'b' })),
+    '실행 폴더 안의 Bash': (w) => ({ hook_event_name: 'PreToolUse', session_id: 's', cwd: w.run, tool_name: 'Bash', tool_input: { command: 'echo x > results.json' } }),
+    '판을 못 찾는 pact:worker': pre('Agent', { subagent_type: 'pact:worker', prompt: '고쳐 주세요' }),
+    'tiers:worker': pre('Agent', { subagent_type: 'tiers:worker', prompt: '고쳐 주세요' }),
+    '메인 세션의 SendMessage': pre('SendMessage', { to: 'agent-1', message: '다시 봐 주세요' }),
+    '다른 에이전트의 SubagentStop': (w) => stopInput(w, 'general-purpose', 'x', '끝'),
+    'pact:worker의 SubagentStop': (w) => stopInput(w, 'pact:worker', `run-dir: ${w.run} , 작업 번호 1`, '끝'),
+    '\\u로 적은 pact': (w) => JSON.stringify(lockedWrite(w)).replace('.pact', '.p\\u0061ct'),
+    '줄을 나눠 적은 JSON': (w) => JSON.stringify(lockedWrite(w), null, 2),
+    '끝에 줄바꿈이 붙은 JSON': (w) => `${JSON.stringify(lockedWrite(w))}\n`,
+    '끝에 줄바꿈이 붙은 상관없는 JSON': () => `${JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' } })}\n`,
+    'JSON이 아닌 글': () => 'not json',
+    '빈 입력': () => '',
+    'JSON 배열': () => '[1,2]',
+  };
+  const denied = [];
+  for (const [label, build] of Object.entries(cases)) {
+    const r = sameBothWays(build, label);
+    assert.equal(r.status, 0, label);
+    if (r.stdout.includes('"deny"')) denied.push(label);
+  }
+  assert.ok(denied.length >= 7, `막는 경우가 충분히 들어 있어야 한다: ${denied.join(', ')}`);
+});
+
+test('the shell pre-check hands guard.mjs the input byte for byte', () => {
+  const w = world();
+  const fake = path.join(w.root, 'plugin');
+  mkdirSync(path.join(fake, 'hooks'), { recursive: true });
+  cpSync(path.join(ROOT, 'hooks', 'guard.sh'), path.join(fake, 'hooks', 'guard.sh'));
+  writeFileSync(path.join(fake, 'hooks', 'guard.mjs'), 'process.stdin.pipe(process.stdout);\n');
+  const env = { ...baseEnv(w), CLAUDE_PLUGIN_ROOT: fake };
+  const tricky = 'echo "$HOME `id` $(id) \\ \\\\n \\$x" \'a\\b\' <<EOF\n\tpact\nEOF\n%s %d \u{1F600} 한글 PACT_INPUT';
+  for (const raw of [
+    JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: tricky } }),
+    `${JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: tricky } }, null, 2)}\n`,
+    'pact\nPACT_INPUT\n$HOME \\\n',
+    `{"a":"pact ${'x'.repeat(200000)}"}`,
+  ]) {
+    const r = spawnSync('sh', ['-c', HOOK_COMMAND], { input: raw, encoding: 'utf8', cwd: w.root, env, maxBuffer: 1 << 24 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, `${raw}\n`);
+  }
+});
+
+test('a call that has nothing to do with pact is answered without starting node; one that does needs node', () => {
+  const w = world();
+  const env = { PATH: '/usr/bin:/bin', HOME: w.home, CLAUDE_PLUGIN_DATA: w.data, CLAUDE_PLUGIN_ROOT: ROOT };
+  const sh = (input) => spawnSync('/bin/sh', ['-c', HOOK_COMMAND], { input: JSON.stringify(input), encoding: 'utf8', cwd: w.root, env });
+  assert.equal(spawnSync('/bin/sh', ['-c', 'command -v node'], { env }).status, 1, '이 PATH에는 node가 없어야 한다');
+  const before = tree(w.root);
+  const idle = sh({ hook_event_name: 'PreToolUse', session_id: 's', cwd: '/p', tool_name: 'Bash', tool_input: { command: 'ls -la && git status', description: '파일 목록' } });
+  assert.equal(idle.status, 0, idle.stderr);
+  assert.equal(idle.stdout, '');
+  assert.equal(idle.stderr, '');
+  assert.deepEqual(tree(w.root), before);
+  const busy = sh({ hook_event_name: 'PreToolUse', session_id: 's', cwd: '/p', tool_name: 'Bash', tool_input: { command: 'cat .pact/a/spec.md' } });
+  assert.equal(busy.status, 127, 'pact가 걸린 호출은 guard.mjs가 봐야 하는데 여기서는 node가 없다');
 });
