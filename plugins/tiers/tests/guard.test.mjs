@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync, rmSync, existsSync, cpSync, chmodSync } from 'node:fs';
+import { spawnSync, execFile } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync, rmSync, existsSync, cpSync, chmodSync, symlinkSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -523,6 +523,7 @@ const CONFIG_TEXTS = [
   '{"enabled":false,"enabled":true}', '{"enabled":true,"enabled":false}', '{"en\\u0061bled":true}',
   '{"enabled":false,"x":{"enabled":true}}', '{"x":{"enabled":true}}', '{"note":"enabled","enabled":true}',
   '{"enabled": false, "prose": [".md"], "note": "a \\\\ b"}', '{"enabled": falsey}', '{"Enabled":true,"enabled":false}',
+  '{"enabled": false}\r\n', '{\r\n  "enabled": true\r\n}\r\n', '{\r\n  "enabled": false\r\n}\r\n', '{"enabled":\rfalse}', '{"enabled": false\r}', '\r{"enabled": true}',
 ];
 
 test('hooks.json: the shell pre-check answers PreToolUse exactly as guard.js does, whatever delegate.json holds', () => {
@@ -667,6 +668,42 @@ function standIns() {
   return { root, plugin, through };
 }
 
+test('hooks.json: a data dir spelled so that node and the shell would open different files is left to guard.js', (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'tiers-spell-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const on = path.join(root, 'on');
+  const off = path.join(root, 'off');
+  for (const [dir, enabled] of [[on, true], [off, false], [path.join(root, 'x\ufffd'), true], [path.join(root, 'o\nn'), true], [path.join(root, 'a..b'), true], [path.join(root, ' on'), true]]) {
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, 'delegate.json'), JSON.stringify({ enabled }));
+  }
+  mkdirSync(path.join(off, 'sub'));
+  symlinkSync(path.join(off, 'sub'), path.join(on, 'link'));
+  const set = 'export "$SPELL_AS=$(printf "$SPELL")"; exec "$@"';
+  const answer = (spelling, { as = 'TIERS_DATA_DIR', cwd = root } = {}) => {
+    const opts = {
+      input: WRITE, encoding: 'utf8', cwd,
+      env: { ...process.env, CLAUDE_PLUGIN_ROOT: PLUGIN, TIERS_DATA_DIR: '', CLAUDE_PLUGIN_DATA: '', TIERS_DELEGATE: '', HOME: off, SPELL: spelling, SPELL_AS: as },
+    };
+    const direct = spawnSync('/bin/sh', ['-c', set, 'sh', 'node', GUARD], opts);
+    const shell = spawnSync('/bin/sh', ['-c', set, 'sh', '/bin/sh', '-c', commandOf('PreToolUse')], opts);
+    return { direct, shell, denied: direct.stdout.includes('"deny"') };
+  };
+  const denies = [
+    `${on}/nosuch/..`, `${on}/link/..`, `${on}/link/../../on`, `${off}/sub/../../on/link/..`, `${root}/nosuch/../on`, `${off}/../on`, `${on}/../on/.`,
+    `${root}/x\\377`, `${root}/x\\377/`, `${root}/x\\376`, `${on}/link/../sub/..`, `${root}/o\\nn`, `${root}/a..b`, `${root}/ on`, `${on}/`, `${on}//`, `${on}/.`, `${root}//on`, 'on', './on', 'on/nosuch/..', 'on/link/..', '../on',
+  ];
+  const quiet = [`${off}`, `${on} `, `${root}/nosuch`, 'off', `${off}/sub/..`];
+  for (const as of ['TIERS_DATA_DIR', 'CLAUDE_PLUGIN_DATA']) {
+    for (const spelling of [...denies, ...quiet]) {
+      const { direct, shell, denied } = answer(spelling, { as, cwd: spelling === '../on' ? off : root });
+      assert.equal(denied, denies.includes(spelling), `${as}=${spelling}: guard.js itself must ${denies.includes(spelling) ? 'deny' : 'stay quiet'}`);
+      assert.equal(shell.stdout, direct.stdout, `${as}=${spelling}`);
+      assert.equal(shell.status, direct.status, `${as}=${spelling}`);
+    }
+  }
+});
+
 test('hooks.json: a guard.sh that is missing, empty, cut short, CRLF or ends without deciding leaves the call to guard.js', (t) => {
   const { root, plugin, through } = standIns();
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -714,6 +751,38 @@ test('hooks.json: a pre-check that dies on the way still leaves the call to guar
     const dir = plugin(`${text.slice(0, at)}${dies}\n${text.slice(at)}`);
     for (const sh of SHELLS) assert.equal(through(dir, sh), 'guard.js', `${sh}: '${dies}' at the start`);
   }
+});
+
+test('hooks.json: a guard.sh with a CR at the end of any one line, or of any two, still leaves a call it would deny to guard.js', async (t) => {
+  const { root, plugin } = standIns();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'data', 'delegate.json'), '{"enabled":true}');
+  writeFileSync(path.join(root, 'input'), WRITE);
+  const lines = GUARD_SH.toString('latin1').split('\n').slice(0, -1);
+  const withCr = (at) => Buffer.from(lines.map((line, i) => `${line}${at.includes(i) ? '\r' : ''}\n`).join(''), 'latin1');
+  const names = new Map();
+  for (let i = 0; i < lines.length; i += 1) {
+    names.set(path.basename(plugin(withCr([i]))), `line ${i + 1}`);
+    for (let j = i + 1; j < lines.length; j += 1) names.set(path.basename(plugin(withCr([i, j]))), `lines ${i + 1} and ${j + 1}`);
+  }
+  assert.equal(names.size, lines.length * (lines.length + 1) / 2);
+  const driver = `body=$(cat "$ROOT/input")
+for d in "$ROOT"/plugin-*; do
+  out=$(CLAUDE_PLUGIN_ROOT=$d "$TRY_SH" -c "$LINE" < "$ROOT/input" 2>/dev/null)
+  rc=$?
+  if [ "$rc" = 0 ] && [ "$out" = "RAN $d/hooks/guard.js
+$body" ]; then echo "\${d##*/} guard.js"; else echo "\${d##*/} $rc"; fi
+done`;
+  const env = { PATH: `${path.join(root, 'bin')}:/usr/bin:/bin`, HOME: root, TIERS_DATA_DIR: path.join(root, 'data'), ROOT: root, LINE: commandOf('PreToolUse') };
+  const runs = await Promise.all(SHELLS.map((sh) => new Promise((resolve, reject) => {
+    execFile('/bin/sh', ['-c', driver], { env: { ...env, TRY_SH: sh === 'sh' ? '/bin/sh' : sh }, maxBuffer: 1 << 24 }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+  })));
+  SHELLS.forEach((sh, k) => {
+    const got = runs[k].trim().split('\n').map((row) => row.split(' '));
+    assert.equal(got.length, names.size, `${sh}: every variant must have run`);
+    const leaks = got.filter(([, how]) => how !== 'guard.js').map(([name, how]) => `${names.get(name)} → ${how}`);
+    assert.deepEqual(leaks, [], `${sh}: a CR made the pre-check answer for guard.js`);
+  });
 });
 
 test('hooks.json: when guard.js is missing or unreadable the pre-check decides nothing — node fails as it did before', (t) => {
