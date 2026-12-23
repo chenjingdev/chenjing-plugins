@@ -758,22 +758,33 @@ test('hooks.json: a guard.sh with a CR at the end of any one line, or of any two
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path.join(root, 'data', 'delegate.json'), '{"enabled":true}');
   writeFileSync(path.join(root, 'input'), WRITE);
+  writeFileSync(path.join(root, 'bin', 'node'), '#!/bin/sh\n[ -f "$1" ] || exit 1\nprintf \'RAN %s LC_ALL=%s\\n\' "$1" "${LC_ALL-unset}"\nexec /bin/cat\n', { mode: 0o755 });
   const lines = GUARD_SH.toString('latin1').split('\n').slice(0, -1);
   const withCr = (at) => Buffer.from(lines.map((line, i) => `${line}${at.includes(i) ? '\r' : ''}\n`).join(''), 'latin1');
   const names = new Map();
+  const singles = [];
   for (let i = 0; i < lines.length; i += 1) {
-    names.set(path.basename(plugin(withCr([i]))), `line ${i + 1}`);
+    singles.push(path.basename(plugin(withCr([i]))));
+    names.set(singles[i], `line ${i + 1}`);
     for (let j = i + 1; j < lines.length; j += 1) names.set(path.basename(plugin(withCr([i, j]))), `lines ${i + 1} and ${j + 1}`);
   }
   assert.equal(names.size, lines.length * (lines.length + 1) / 2);
   const driver = `body=$(cat "$ROOT/input")
 for d in "$ROOT"/plugin-*; do
-  out=$(CLAUDE_PLUGIN_ROOT=$d "$TRY_SH" -c "$LINE" < "$ROOT/input" 2>/dev/null)
+  out=$(CLAUDE_PLUGIN_ROOT=$d LC_ALL=ko_KR.UTF-8 "$TRY_SH" -c "$LINE" < "$ROOT/input" 2>/dev/null)
   rc=$?
-  if [ "$rc" = 0 ] && [ "$out" = "RAN $d/hooks/guard.js
-$body" ]; then echo "\${d##*/} guard.js"; else echo "\${d##*/} $rc"; fi
+  if [ "$rc" = 0 ] && [ "$out" = "RAN $d/hooks/guard.js LC_ALL=ko_KR.UTF-8
+$body" ]; then how=guard.js; else how=$rc; fi
+  case " $SINGLES " in
+    *" \${d##*/} "*)
+      out=$(unset LC_ALL; CLAUDE_PLUGIN_ROOT=$d "$TRY_SH" -c "$LINE" < "$ROOT/input" 2>/dev/null)
+      rc=$?
+      [ "$rc" = 0 ] && [ "$out" = "RAN $d/hooks/guard.js LC_ALL=unset
+$body" ] || how=$how/$rc ;;
+  esac
+  echo "\${d##*/} $how"
 done`;
-  const env = { PATH: `${path.join(root, 'bin')}:/usr/bin:/bin`, HOME: root, TIERS_DATA_DIR: path.join(root, 'data'), ROOT: root, LINE: commandOf('PreToolUse') };
+  const env = { PATH: `${path.join(root, 'bin')}:/usr/bin:/bin`, HOME: root, TIERS_DATA_DIR: path.join(root, 'data'), ROOT: root, LINE: commandOf('PreToolUse'), SINGLES: singles.join(' ') };
   const runs = await Promise.all(SHELLS.map((sh) => new Promise((resolve, reject) => {
     execFile('/bin/sh', ['-c', driver], { env: { ...env, TRY_SH: sh === 'sh' ? '/bin/sh' : sh }, maxBuffer: 1 << 24 }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
   })));
