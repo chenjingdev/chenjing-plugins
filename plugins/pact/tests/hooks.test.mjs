@@ -1714,10 +1714,13 @@ test('an input at or over the size limit is left to guard.mjs, even when nothing
     assert.equal(small.status, capsItsRead(shell) ? 0 : 127, `${shell}: 읽는 양을 끊을 수 있는 셸만 작은 입력을 스스로 가른다`);
     for (const fake of [{}, { BASH_VERSION: '5' }, { BASH_VERSION: '5', ZSH_VERSION: '5' }]) {
       const big = spawnSync(shell, ['-c', HOOK_COMMAND], { input: write(160000), encoding: 'utf8', cwd: w.root, env: { ...env, ...fake } });
-      assert.equal(big.status, 127, `${shell} ${JSON.stringify(fake)}: 큰 입력은 guard.mjs가 봐야 하는데 여기서는 node가 없다`);
+      const reads = (capsItsRead(shell) || (fake.BASH_VERSION && shell === '/bin/dash')) && !fake.ZSH_VERSION;
+      assert.equal(big.status, reads ? 2 : 127, `${shell} ${JSON.stringify(fake)}: 큰 입력은 guard.mjs가 봐야 하는데 여기서는 node가 없다`);
+      assert.match(big.stderr, /node/, `${shell} ${JSON.stringify(fake)}`);
       if (capsItsRead(shell) && !fake.ZSH_VERSION) continue;
       const named = spawnSync(shell, ['-c', HOOK_COMMAND], { input: write(8000), encoding: 'utf8', cwd: w.root, env: { ...env, ...fake } });
-      assert.equal(named.status, 127, `${shell} ${JSON.stringify(fake)}: 셸 이름만 믿고 읽지 않는다`);
+      assert.equal(named.status, reads ? 2 : 127, `${shell} ${JSON.stringify(fake)}: 셸 이름만 믿고 읽지 않는다`);
+      assert.match(named.stderr, /node/, `${shell} ${JSON.stringify(fake)}`);
     }
   }
 });
@@ -1823,8 +1826,8 @@ test('a pre-check that dies after it has taken the input blocks the call; one th
   const w = world();
   const { plugin, through } = standIns(w);
   const text = GUARD_SH.toString('utf8');
-  const start = text.match(/\n_pact_main\(\) \{\n/);
-  const read = text.match(/pact_in \|\| pact_end=\$\?(?:; :)?\n(?= *if \[ "\$pact_end" = 1 \])/);
+  const start = text.match(/\n_pact_main\(\) \{(?: :)?\n/);
+  const read = text.match(/pact_in \|\| pact_end=\$\?(?:; :)?\n(?= *if (?:\[|test) "\$pact_end" = 1 )/);
   assert.ok(start && read, 'guard.sh에서 시작하는 자리와 입력을 읽는 자리를 찾아야 한다');
   const put = (found, line) => plugin(`${text.slice(0, found.index + found[0].length)}${line}\n${text.slice(found.index + found[0].length)}`);
   for (const dies of [': $((1/0))', 'return 5', 'exit 0', 'exit 1']) {
@@ -1876,6 +1879,71 @@ done`;
   assert.deepEqual(leaks, [], 'CR이 든 guard.sh가 pact 호출을 guard.mjs에 온전히 넘기지 않았다');
 });
 
+const BIG_CALL = PACT_CALL.replace('spec.md', `spec.md # ${'x'.repeat(70000)}`);
+const MID_CALL = PACT_CALL.replace('spec.md', `spec.md # ${'x'.repeat(10000)}`);
+
+function hardWorld() {
+  const w = world();
+  const { plugin } = standIns(w);
+  const dir = plugin(GUARD_SH);
+  writeFileSync(path.join(w.root, 'stand-in-bin', 'node'), '#!/bin/sh\nunset -f printf\nprintf \'RAN %s\\n\' "$1"\nexec /bin/cat\n', { mode: 0o755 });
+  const env = { PATH: `${path.join(w.root, 'stand-in-bin')}:/usr/bin:/bin`, HOME: w.home, CLAUDE_PLUGIN_DATA: w.data, CLAUDE_PLUGIN_ROOT: dir };
+  const run = (raw, { more = {}, before = '' } = {}) => spawnSync('/bin/sh', ['-c', before + HOOK_COMMAND], { input: raw, encoding: 'utf8', cwd: w.root, env: { ...env, ...more }, maxBuffer: 1 << 24 });
+  const ran = `RAN ${dir}/hooks/guard.mjs\n`;
+  const kept = (r, raw) => r.status === 2 || (r.status === 0 && [ran + raw, `${ran}${raw}\n`].includes(r.stdout));
+  return { w, run, kept };
+}
+
+test('a shell function or a fake cat put in the environment does not keep a pact call from guard.mjs', () => {
+  const { w, run, kept } = hardWorld();
+  for (const name of ['read', 'printf', 'cat', 'command', 'test', '[', 'echo', 'true', 'builtin', 'node', 'trap', 'exit', 'exec', 'return', 'unset', ':', '.', 'set', 'eval', 'source', 'shopt']) {
+    for (const body of ['() { return 0; }', '() { return 1; }']) {
+      for (const raw of [PACT_CALL, BIG_CALL]) {
+        const r = run(raw, { more: { [`BASH_FUNC_${name}%%`]: body } });
+        assert.ok(kept(r, raw), `${name} ${body}, ${raw.length}바이트: 끝 값 ${r.status}`);
+      }
+    }
+  }
+  const fake = path.join(w.root, 'fake-cat');
+  mkdirSync(fake);
+  writeFileSync(path.join(fake, 'cat'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const r = run(BIG_CALL, { more: { PATH: `${fake}:${path.join(w.root, 'stand-in-bin')}:/usr/bin:/bin` } });
+  assert.ok(kept(r, BIG_CALL), `PATH 앞의 가짜 cat: 끝 값 ${r.status}`);
+});
+
+test('with a file size, open file or process limit too small to hand the input over, the call is blocked', () => {
+  const { run, kept } = hardWorld();
+  for (const limit of ['ulimit -f 0', 'ulimit -f 8', 'ulimit -n 4', 'ulimit -n 5', 'ulimit -n 6', 'ulimit -n 7', 'ulimit -n 8', 'ulimit -n 9', 'ulimit -n 10', 'ulimit -n 11', 'ulimit -n 16', 'ulimit -u 1']) {
+    for (const raw of [PACT_CALL, MID_CALL, BIG_CALL]) {
+      const r = run(raw, { before: `${limit} || exit 2; ` });
+      assert.ok(kept(r, raw), `${limit}, ${raw.length}바이트: 끝 값 ${r.status === null ? r.signal : r.status}`);
+    }
+  }
+});
+
+test('when guard.mjs ends by a signal or with 126 and above, or node cannot start, the call is blocked; any other exit code is passed on', () => {
+  const { w, run } = hardWorld();
+  const ends = [['exit 0', 0], ['exit 1', 1], ['exit 3', 3], ['exit 125', 125], ['exit 126', 2], ['exit 127', 2], ['exit 128', 2], ['exit 200', 2],
+    ['kill -TERM $$', 2], ['kill -KILL $$', 2], ['kill -XFSZ $$', 2], ['kill -PIPE $$', 2], ['kill -HUP $$', 2]];
+  ends.forEach(([end, want], k) => {
+    const bin = path.join(w.root, `ends-${k}`);
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, 'node'), `#!/bin/sh\n/bin/cat >/dev/null\necho RAN\n${end}\n`, { mode: 0o755 });
+    for (const raw of [PACT_CALL, BIG_CALL]) {
+      const r = run(raw, { more: { PATH: `${bin}:/usr/bin:/bin` } });
+      assert.deepEqual([r.status, r.stdout], [want, 'RAN\n'], `guard.mjs가 '${end}'로 끝남, ${raw.length}바이트`);
+    }
+  });
+  const none = path.join(w.root, 'no-node');
+  mkdirSync(none);
+  const dull = path.join(w.root, 'dull-node');
+  mkdirSync(dull);
+  writeFileSync(path.join(dull, 'node'), '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+  for (const bin of [none, dull]) {
+    for (const raw of [PACT_CALL, BIG_CALL]) assert.equal(run(raw, { more: { PATH: bin } }).status, 2, `${path.basename(bin)}, ${raw.length}바이트`);
+  }
+});
+
 test('when guard.mjs is missing or unreadable the pre-check decides nothing — node fails as it did before', () => {
   const w = world();
   const { plugin } = standIns(w);
@@ -1907,5 +1975,6 @@ test('a call that has nothing to do with pact is answered without starting node;
   } else assert.equal(idle.status, 127, '읽는 양을 끊지 못하는 sh는 모든 호출을 guard.mjs에 맡긴다');
   assert.deepEqual(tree(w.root), before);
   const busy = sh({ hook_event_name: 'PreToolUse', session_id: 's', cwd: '/p', tool_name: 'Bash', tool_input: { command: 'cat .pact/a/spec.md' } });
-  assert.equal(busy.status, 127, 'pact가 걸린 호출은 guard.mjs가 봐야 하는데 여기서는 node가 없다');
+  assert.equal(busy.status, capsItsRead('/bin/sh') ? 2 : 127, 'pact가 걸린 호출은 guard.mjs가 봐야 하는데 여기서는 node가 없다');
+  assert.match(busy.stderr, /node/);
 });
