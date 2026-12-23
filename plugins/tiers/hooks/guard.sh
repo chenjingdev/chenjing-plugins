@@ -4,7 +4,13 @@ tiers_nl='
 tiers_off() {
   [ -z "${TIERS_DELEGATE-}" ] || return 1
   tiers_dir=${TIERS_DATA_DIR:-${CLAUDE_PLUGIN_DATA-}}
-  [ -n "$tiers_dir" ] || return 1
+  case $tiers_dir in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  case $tiers_dir in
+    *..*|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._\ -]*) return 1 ;;
+  esac
   [ -e "$tiers_dir/delegate.json" ] || return 0
   [ -f "$tiers_dir/delegate.json" ] || return 1
   tiers_cfg=
@@ -28,10 +34,7 @@ _tiers_main() {
   tiers_lc=${LC_ALL-}
   tiers_had=${LC_ALL+1}
   LC_ALL=C
-  if tiers_off; then
-    trap - EXIT
-    exec cat >/dev/null
-  fi
+  tiers_off && { trap - EXIT; exec cat >/dev/null; }
   if [ -n "$tiers_had" ]; then LC_ALL=$tiers_lc; else unset LC_ALL; fi
 }
 [ "${1-}" = --lib ] && return 0
