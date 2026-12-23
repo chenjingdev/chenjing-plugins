@@ -579,7 +579,8 @@ test('hooks.json: with delegate off the pre-check answers without node; with it 
   writeFileSync(path.join(d, 'delegate.json'), '{"enabled":true}');
   const on = spawnSync('/bin/sh', ['-c', commandOf('PreToolUse')], noNode);
   rmSync(d, { recursive: true, force: true });
-  assert.equal(on.status, 127, 'on means guard.js must run, and here it cannot');
+  assert.equal(on.status, 2, 'on means guard.js must run, and here it cannot');
+  assert.match(on.stderr, /node/);
 });
 
 test('hooks.json: SubagentStop never takes the pre-check — off still closes a handoff out', () => {
@@ -692,6 +693,7 @@ test('hooks.json: a data dir spelled so that node and the shell would open diffe
   const denies = [
     `${on}/nosuch/..`, `${on}/link/..`, `${on}/link/../../on`, `${off}/sub/../../on/link/..`, `${root}/nosuch/../on`, `${off}/../on`, `${on}/../on/.`,
     `${root}/x\\377`, `${root}/x\\377/`, `${root}/x\\376`, `${on}/link/../sub/..`, `${root}/o\\nn`, `${root}/a..b`, `${root}/ on`, `${on}/`, `${on}//`, `${on}/.`, `${root}//on`, 'on', './on', 'on/nosuch/..', 'on/link/..', '../on',
+    `${on}${'/'.repeat(975)}`, `${on}${'/.'.repeat(490)}`, `${root}${'/'.repeat(2000)}on`, `${on}${'/'.repeat(900)}`, `${on}${'/'.repeat(4000)}`, `${on}${'/'.repeat(Math.max(1, 500 - on.length))}`,
   ];
   const quiet = [`${off}`, `${on} `, `${root}/nosuch`, 'off', `${off}/sub/..`];
   for (const as of ['TIERS_DATA_DIR', 'CLAUDE_PLUGIN_DATA']) {
@@ -799,6 +801,57 @@ done`;
     const leaks = got.filter(([, how]) => how !== 'guard.js').map(([name, how]) => `${names.get(name)} → ${how}`);
     assert.deepEqual(leaks, [], `${sh}: a CR made the pre-check answer for guard.js`);
   });
+});
+
+function hardStandIns(t) {
+  const { root, plugin } = standIns();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'data', 'delegate.json'), '{"enabled":true}');
+  writeFileSync(path.join(root, 'bin', 'node'), '#!/bin/sh\nunset -f printf\nprintf \'RAN %s\\n\' "$1"\nexec /bin/cat\n', { mode: 0o755 });
+  const dir = plugin(GUARD_SH);
+  const env = { PATH: `${path.join(root, 'bin')}:/usr/bin:/bin`, HOME: root, TIERS_DATA_DIR: path.join(root, 'data'), CLAUDE_PLUGIN_ROOT: dir };
+  const run = ({ more = {}, before = '' } = {}) => spawnSync('/bin/sh', ['-c', before + commandOf('PreToolUse')], { input: WRITE, encoding: 'utf8', env: { ...env, ...more }, timeout: 20000 });
+  const kept = (r) => r.status === 2 || (r.status === 0 && r.stdout === `RAN ${dir}/hooks/guard.js\n${WRITE}`);
+  const old = (before) => spawnSync('/bin/sh', ['-c', `${before}node "${dir}/hooks/guard.js"`], { input: WRITE, encoding: 'utf8', env, timeout: 20000 });
+  return { root, run, kept, old };
+}
+
+test('hooks.json: a shell function put in the environment does not turn a call guard.js would deny into a quiet pass', (t) => {
+  const { run, kept } = hardStandIns(t);
+  for (const name of ['read', 'printf', 'cat', 'command', 'test', '[', 'echo', 'true', 'builtin', 'node', 'trap', 'exit', 'exec', 'return', 'unset', ':', '.', 'set', 'eval', 'source', 'shopt']) {
+    for (const body of ['() { return 0; }', '() { return 1; }']) {
+      const r = run({ more: { [`BASH_FUNC_${name}%%`]: body } });
+      assert.ok(kept(r), `${name} ${body}: status ${r.status === null ? r.signal : r.status}`);
+    }
+  }
+});
+
+test('hooks.json: with no room for another process, or very few open files, a call guard.js would deny is blocked', (t) => {
+  const { run, kept, old } = hardStandIns(t);
+  for (const limit of ['ulimit -u 1', 'ulimit -n 4', 'ulimit -n 5', 'ulimit -n 6', 'ulimit -n 7', 'ulimit -n 8', 'ulimit -n 9', 'ulimit -n 10', 'ulimit -n 11', 'ulimit -n 16', 'ulimit -f 0']) {
+    const r = run({ before: `${limit} || exit 2; ` });
+    const was = old(`${limit} || exit 2; `);
+    assert.ok(kept(r) || (r.status === was.status && r.stdout === was.stdout), `${limit}: status ${r.status === null ? r.signal : r.status}, the plain node line gave ${was.status}`);
+  }
+});
+
+test('hooks.json: when guard.js ends by a signal or with 126 and above, or node cannot start, the call is blocked; any other exit code is passed on', (t) => {
+  const { root, run } = hardStandIns(t);
+  const ends = [['exit 0', 0], ['exit 1', 1], ['exit 3', 3], ['exit 125', 125], ['exit 126', 2], ['exit 127', 2], ['exit 128', 2], ['exit 200', 2],
+    ['kill -TERM $$', 2], ['kill -KILL $$', 2], ['kill -XFSZ $$', 2], ['kill -PIPE $$', 2], ['kill -HUP $$', 2]];
+  ends.forEach(([end, want], k) => {
+    const bin = path.join(root, `ends-${k}`);
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, 'node'), `#!/bin/sh\n/bin/cat >/dev/null\necho RAN\n${end}\n`, { mode: 0o755 });
+    const r = run({ more: { PATH: `${bin}:/usr/bin:/bin` } });
+    assert.deepEqual([r.status, r.stdout], [want, 'RAN\n'], `guard.js ends with '${end}'`);
+  });
+  const none = path.join(root, 'no-node');
+  mkdirSync(none);
+  const dull = path.join(root, 'dull-node');
+  mkdirSync(dull);
+  writeFileSync(path.join(dull, 'node'), '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+  for (const bin of [none, dull]) assert.equal(run({ more: { PATH: bin } }).status, 2, path.basename(bin));
 });
 
 test('hooks.json: when guard.js is missing or unreadable the pre-check decides nothing — node fails as it did before', (t) => {
