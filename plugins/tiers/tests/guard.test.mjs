@@ -744,7 +744,7 @@ test('hooks.json: a pre-check that dies on the way still leaves the call to guar
   const { root, plugin, through } = standIns();
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const text = GUARD_SH.toString('utf8');
-  const start = text.match(/\n_tiers_main\(\) \{\n/);
+  const start = text.match(/\n_tiers_main\(\) \{ :\n/);
   assert.ok(start, 'guard.sh must have the place where the pre-check starts');
   const at = start.index + start[0].length;
   for (const dies of [': $((1/0))', 'return 5', 'exit 0', 'exit 1']) {
