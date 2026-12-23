@@ -31,9 +31,9 @@ tiers_off() {
 }
 _tiers_main() {
   [ -f "$TIERS_HOOKS/guard.js" ] && [ -r "$TIERS_HOOKS/guard.js" ] || return 0
-  tiers_lc=${LC_ALL-}
-  tiers_had=${LC_ALL+1}
-  LC_ALL=C
+  tiers_lc=${LC_ALL-}; :
+  tiers_had=${LC_ALL+1}; :
+  LC_ALL=C; :
   tiers_off && { trap - EXIT; exec cat >/dev/null; }
   if [ -n "$tiers_had" ]; then LC_ALL=$tiers_lc; else unset LC_ALL; fi
 }
