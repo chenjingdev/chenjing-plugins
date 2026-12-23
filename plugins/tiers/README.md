@@ -35,7 +35,7 @@ tiers는 이 상속을 끊는다. 판단·설계·검증은 세션 모델이 그
 
 ### 훅이 하는 일
 
-`hooks/guard.js` 하나가 SessionStart, PreToolUse, SubagentStop에 붙는다. 설정 파일은 호출마다 다시 읽으니 바꾸면 바로 먹는다. SessionStart와 PreToolUse는 `hooks/guard.sh`가 먼저 본다(0.5.1). `TIERS_DELEGATE`가 비어 있고 `delegate.json`이 없거나 `"enabled": false` 하나만 적혀 있으면 node를 띄우지 않고 끝내고, 그 밖에는 전처럼 guard.js가 판정한다. 훅 명령이 셸 문법이라 Windows에서는 Git Bash가 있어야 돈다. 스위치는 `enabled` 하나다. 켜면 아래가 한꺼번에 돌고, 끄면 모델 고정까지 전부 멈춘다.
+`hooks/guard.js` 하나가 SessionStart, PreToolUse, SubagentStop에 붙는다. 설정 파일은 호출마다 다시 읽으니 바꾸면 바로 먹는다. SessionStart와 PreToolUse는 `hooks/guard.sh`가 먼저 본다(0.5.1). `TIERS_DELEGATE`가 비어 있고 `delegate.json`이 없거나 `"enabled": false` 하나만 적혀 있으면 node를 띄우지 않고 끝내고, 그 밖에는 전처럼 guard.js가 판정한다. 훅 줄이 guard.js를 셸의 EXIT 덫에 걸어 두고 guard.sh를 읽으므로, guard.sh가 없거나 깨졌어도(잘림 · CRLF 줄 끝) guard.js가 판정한다. 훅 명령이 셸 문법이라 Windows에서는 Git Bash가 있어야 돈다. 스위치는 `enabled` 하나다. 켜면 아래가 한꺼번에 돌고, 끄면 모델 고정까지 전부 멈춘다.
 
 - **역할문**: 세션이 시작·재개되거나 컴팩션이 일어나면 `skills/delegate/references/role.md`를 그대로 컨텍스트에 넣는다. 세션이 첫 도구를 고르기 전에 자기 자리를 안다. 규칙 본문과 효력 범위는 그 파일 하나에만 있고, 이 문서도 스킬도 그 파일을 가리키기만 한다. 꺼져 있으면 넣지 않는다. 세션 중간에 `on`을 켰으면 스킬이 같은 파일을 따르라고 한다.
 - **모델 고정**: Agent 호출에 `model`이 없으면 설정 모델을 채운다. `tiers:worker`는 모델을 적어 보내도 설정 모델로 바꾼다. `fork`는 건드리지 않는다. 범위는 `pin: all | worker`.

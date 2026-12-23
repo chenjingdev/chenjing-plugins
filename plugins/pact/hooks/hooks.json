@@ -4,7 +4,7 @@
       {
         "matcher": "Agent|SendMessage|Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
-          { "type": "command", "command": "PACT_HOOKS=\"${CLAUDE_PLUGIN_ROOT}/hooks\"; . \"$PACT_HOOKS/guard.sh\"", "timeout": 10 }
+          { "type": "command", "command": "PACT_HOOKS=\"${CLAUDE_PLUGIN_ROOT}/hooks\"; trap 'node \"$PACT_HOOKS/guard.mjs\"; exit $?' EXIT; [ ! -r \"$PACT_HOOKS/guard.sh\" ] || . \"$PACT_HOOKS/guard.sh\"", "timeout": 10 }
         ]
       }
     ],
@@ -12,7 +12,7 @@
       {
         "matcher": "",
         "hooks": [
-          { "type": "command", "command": "PACT_HOOKS=\"${CLAUDE_PLUGIN_ROOT}/hooks\"; . \"$PACT_HOOKS/guard.sh\"", "timeout": 10 }
+          { "type": "command", "command": "PACT_HOOKS=\"${CLAUDE_PLUGIN_ROOT}/hooks\"; trap 'node \"$PACT_HOOKS/guard.mjs\"; exit $?' EXIT; [ ! -r \"$PACT_HOOKS/guard.sh\" ] || . \"$PACT_HOOKS/guard.sh\"", "timeout": 10 }
         ]
       }
     ]

@@ -1,3 +1,6 @@
+tiers_nl='
+'
+[ "${#tiers_nl}" = 1 ] || return 0; :
 tiers_off() {
   [ -z "${TIERS_DELEGATE-}" ] || return 1
   tiers_dir=${TIERS_DATA_DIR:-${CLAUDE_PLUGIN_DATA-}}
@@ -20,13 +23,16 @@ tiers_off() {
   esac
   return 0
 }
+_tiers_main() {
+  [ -f "$TIERS_HOOKS/guard.js" ] && [ -r "$TIERS_HOOKS/guard.js" ] || return 0
+  tiers_lc=${LC_ALL-}
+  tiers_had=${LC_ALL+1}
+  LC_ALL=C
+  if tiers_off; then
+    trap - EXIT
+    exec cat >/dev/null
+  fi
+  if [ -n "$tiers_had" ]; then LC_ALL=$tiers_lc; else unset LC_ALL; fi
+}
 [ "${1-}" = --lib ] && return 0
-
-tiers_lc=${LC_ALL-}
-tiers_had=${LC_ALL+1}
-LC_ALL=C
-if tiers_off; then
-  exec cat >/dev/null
-fi
-if [ -n "$tiers_had" ]; then LC_ALL=$tiers_lc; else unset LC_ALL; fi
-exec node "$TIERS_HOOKS/guard.js"
+_tiers_main

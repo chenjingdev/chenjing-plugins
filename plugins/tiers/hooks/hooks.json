@@ -4,7 +4,7 @@
       {
         "matcher": "Agent|Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
-          { "type": "command", "command": "TIERS_HOOKS=\"${CLAUDE_PLUGIN_ROOT}/hooks\"; . \"$TIERS_HOOKS/guard.sh\"", "timeout": 10 }
+          { "type": "command", "command": "TIERS_HOOKS=\"${CLAUDE_PLUGIN_ROOT}/hooks\"; trap 'node \"$TIERS_HOOKS/guard.js\"; exit $?' EXIT; [ ! -r \"$TIERS_HOOKS/guard.sh\" ] || . \"$TIERS_HOOKS/guard.sh\"", "timeout": 10 }
         ]
       }
     ],
@@ -20,7 +20,7 @@
       {
         "matcher": "startup|resume|clear|compact",
         "hooks": [
-          { "type": "command", "command": "TIERS_HOOKS=\"${CLAUDE_PLUGIN_ROOT}/hooks\"; . \"$TIERS_HOOKS/guard.sh\"", "timeout": 10 }
+          { "type": "command", "command": "TIERS_HOOKS=\"${CLAUDE_PLUGIN_ROOT}/hooks\"; trap 'node \"$TIERS_HOOKS/guard.js\"; exit $?' EXIT; [ ! -r \"$TIERS_HOOKS/guard.sh\" ] || . \"$TIERS_HOOKS/guard.sh\"", "timeout": 10 }
         ]
       }
     ]
