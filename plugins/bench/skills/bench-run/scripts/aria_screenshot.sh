@@ -4,6 +4,8 @@
 url=$1; out=$2; h=${3:-1900}
 CH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 prof=$(mktemp -d /tmp/aria-shot-XXXXXX)
-timeout 45 "$CH" --headless=new --disable-gpu --hide-scrollbars --no-first-run --user-data-dir="$prof" --window-size=1800,$h --timeout=12000 --screenshot="$out" "$url/" >/dev/null 2>&1
-pkill -f "$prof" 2>/dev/null; rm -rf "$prof"
+timeout 45 "$CH" --headless=new --disable-gpu --hide-scrollbars --no-first-run --user-data-dir="$prof" --window-size=1800,$h --timeout=12000 --screenshot="$out" "$url/" >/dev/null 2>&1 &
+shot=$!
+wait $shot
+kill -- -$shot 2>/dev/null; sleep 0.3; rm -rf "$prof"
 [[ -s "$out" ]] && echo "OK $out" || { echo "FAIL $out" >&2; exit 1; }
