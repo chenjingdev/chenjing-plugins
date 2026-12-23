@@ -3,7 +3,7 @@
 import { PACT_GITIGNORE } from '../scripts/paths.mjs';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, symlinkSync, utimesSync, rmSync, cpSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, statSync, symlinkSync, utimesSync, rmSync, cpSync, chmodSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -127,7 +127,7 @@ test('hooks.json hangs one command on PreToolUse and SubagentStop through ${CLAU
     assert.ok(hook.timeout > 0, 'timeout이 있다');
   }
   assert.equal(new Set(hooks.map((h) => h.command)).size, 1, '훅 명령은 하나다');
-  assert.equal(hooks[0].command, 'PACT_HOOKS="${CLAUDE_PLUGIN_ROOT}/hooks"; . "$PACT_HOOKS/guard.sh"');
+  assert.equal(hooks[0].command, 'PACT_HOOKS="${CLAUDE_PLUGIN_ROOT}/hooks"; trap \'node "$PACT_HOOKS/guard.mjs"; exit $?\' EXIT; [ ! -r "$PACT_HOOKS/guard.sh" ] || . "$PACT_HOOKS/guard.sh"');
   for (const file of ['guard.sh', 'guard.mjs']) assert.ok(existsSync(path.join(ROOT, 'hooks', file)), `hooks/${file}가 있다`);
 });
 
@@ -1622,7 +1622,7 @@ const HOOK_COMMAND = PRE_HOOK.command;
 const HALF_TIMEOUT = PRE_HOOK.timeout * 500;
 const LIMIT = 65536;
 const SHELLS = ['sh', '/bin/bash', '/bin/zsh', '/bin/dash'].filter((shell) => shell === 'sh' || existsSync(shell));
-const capsItsRead = (shell) => spawnSync(shell, ['-c', 'printf %s "${BASH_VERSION-}${ZSH_VERSION-}"'], { encoding: 'utf8' }).stdout !== '';
+const capsItsRead = (shell) => spawnSync(shell, ['-c', '[ -n "${BASH_VERSION-}" ] && [ -z "${ZSH_VERSION-}" ]']).status === 0;
 const rawOf = (input) => (typeof input === 'string' ? input : JSON.stringify(input));
 
 // 같은 입력을 guard.mjs에 바로 넣은 것과 hooks.json의 명령 줄로 넣은 것. 놀이터는 따로 써서 한쪽이 남긴 파일이 다른 쪽에 보이지 않는다.
@@ -1712,9 +1712,12 @@ test('an input at or over the size limit is left to guard.mjs, even when nothing
   for (const shell of SHELLS) {
     const small = spawnSync(shell, ['-c', HOOK_COMMAND], { input: write(8000), encoding: 'utf8', cwd: w.root, env });
     assert.equal(small.status, capsItsRead(shell) ? 0 : 127, `${shell}: 읽는 양을 끊을 수 있는 셸만 작은 입력을 스스로 가른다`);
-    for (const fake of [{}, { BASH_VERSION: '5', ZSH_VERSION: '5' }]) {
+    for (const fake of [{}, { BASH_VERSION: '5' }, { BASH_VERSION: '5', ZSH_VERSION: '5' }]) {
       const big = spawnSync(shell, ['-c', HOOK_COMMAND], { input: write(160000), encoding: 'utf8', cwd: w.root, env: { ...env, ...fake } });
       assert.equal(big.status, 127, `${shell} ${JSON.stringify(fake)}: 큰 입력은 guard.mjs가 봐야 하는데 여기서는 node가 없다`);
+      if (capsItsRead(shell) && !fake.ZSH_VERSION) continue;
+      const named = spawnSync(shell, ['-c', HOOK_COMMAND], { input: write(8000), encoding: 'utf8', cwd: w.root, env: { ...env, ...fake } });
+      assert.equal(named.status, 127, `${shell} ${JSON.stringify(fake)}: 셸 이름만 믿고 읽지 않는다`);
     }
   }
 });
@@ -1753,6 +1756,102 @@ test('a checkout with core.autocrlf=true still gets a guard.sh the shell can run
   const r = spawnSync('sh', ['-c', HOOK_COMMAND], { input: JSON.stringify(input), encoding: 'utf8', cwd: w.root, env: { ...baseEnv(w), CLAUDE_PLUGIN_ROOT: path.join(checkout, 'plugins', 'pact') } });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(r.stdout.includes('"deny"'), r.stdout);
+});
+
+const GUARD_SH = readFileSync(path.join(ROOT, 'hooks', 'guard.sh'));
+const IDLE_CALL = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 's', cwd: '/p', tool_name: 'Bash', tool_input: { command: 'ls -la && git status' } });
+const PACT_CALL = JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 's', cwd: '/p', tool_name: 'Bash', tool_input: { command: 'cat .pact/a/spec.md' } });
+
+function standIns(w) {
+  const bin = path.join(w.root, 'stand-in-bin');
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, 'node'), '#!/bin/sh\n[ -f "$1" ] || exit 1\nprintf \'RAN %s\\n\' "$1"\nexec /bin/cat\n', { mode: 0o755 });
+  const env = { PATH: `${bin}:/usr/bin:/bin`, HOME: w.home, CLAUDE_PLUGIN_DATA: w.data };
+  let n = 0;
+  const plugin = (guard, { mjs = true } = {}) => {
+    const dir = path.join(w.root, `plugin-${(n += 1)}`);
+    mkdirSync(path.join(dir, 'hooks'), { recursive: true });
+    if (mjs) writeFileSync(path.join(dir, 'hooks', 'guard.mjs'), '');
+    if (guard !== null) writeFileSync(path.join(dir, 'hooks', 'guard.sh'), guard);
+    return dir;
+  };
+  const through = (dir, raw, shell, before = '') => {
+    const r = spawnSync(shell, ['-c', before + HOOK_COMMAND], { input: raw, encoding: 'utf8', cwd: w.root, env: { ...env, CLAUDE_PLUGIN_ROOT: dir } });
+    const ran = `RAN ${dir}/hooks/guard.mjs\n`;
+    if (r.status === 0 && [ran + raw, `${ran}${raw}\n`].includes(r.stdout)) return 'guard.mjs';
+    return r.status === 0 && r.stdout ? 'other output' : r.status;
+  };
+  return { plugin, through };
+}
+
+test('a guard.sh that is missing, empty, cut short, CRLF or ends without deciding leaves the whole input to guard.mjs', () => {
+  const w = world();
+  const { plugin, through } = standIns(w);
+  const text = GUARD_SH.toString('latin1');
+  const bytes = (latin1) => Buffer.from(latin1, 'latin1');
+  const whole = {
+    CRLF: bytes(text.replace(/\n/g, '\r\n')), CR: bytes(text.replace(/\n/g, '\r')), '빈 파일': '', BOM: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), GUARD_SH]),
+    '앞쪽만 CRLF': bytes(text.slice(0, text.length >> 1).replace(/\n/g, '\r\n') + text.slice(text.length >> 1)), 없음: null,
+  };
+  const folder = plugin(null);
+  mkdirSync(path.join(folder, 'hooks', 'guard.sh'));
+  const unreadable = plugin(GUARD_SH);
+  chmodSync(path.join(unreadable, 'hooks', 'guard.sh'), 0);
+  const dirs = { ...Object.fromEntries(Object.entries(whole).map(([name, guard]) => [name, plugin(guard)])), 폴더: folder, ...(process.getuid() ? { '못 읽음': unreadable } : {}) };
+  const ends = [...text].flatMap((ch, i) => (ch === '\n' ? [i + 1] : []));
+  const odd = ['return 0', 'return 1', 'return 126', 'return 127', '(exit 3)', 'false', 'nosuchcmd_zz', 'if then', 'f() {', 'exit 0', 'exit 1', 'exit 2', 'exit 126', 'exit 127'];
+  for (const shell of SHELLS) {
+    const near = ['sh', '/bin/dash'].includes(shell) ? [-1, 0, 1] : [0];
+    const cuts = new Set([0, ...ends.flatMap((end) => near.map((k) => end + k))]);
+    if (near.length > 1) for (let cut = GUARD_SH.length - 40; cut < GUARD_SH.length; cut += 1) cuts.add(cut);
+    for (const cut of cuts) {
+      if (cut >= GUARD_SH.length - 1) continue;
+      assert.equal(through(plugin(GUARD_SH.subarray(0, cut)), IDLE_CALL, shell), 'guard.mjs', `${shell}: ${cut}바이트에서 잘린 guard.sh`);
+    }
+    for (const [name, dir] of Object.entries(dirs)) {
+      for (const before of ['', 'set -eu; ']) assert.equal(through(dir, IDLE_CALL, shell, before), 'guard.mjs', `${shell} ${before}: ${name} guard.sh`);
+    }
+    for (const end of odd) assert.equal(through(plugin(`${end}\n`), IDLE_CALL, shell), 'guard.mjs', `${shell}: '${end}'로 끝난 앞 검사`);
+    for (const code of [0, 2]) assert.equal(through(plugin(`trap - EXIT\nexit ${code}\n`), PACT_CALL, shell), code, `${shell}: EXIT 덫을 풀고 exit ${code}로 끝난 앞 검사`);
+  }
+  const quiet = spawnSync('sh', ['-c', HOOK_COMMAND], { input: IDLE_CALL, encoding: 'utf8', cwd: w.root, env: { ...baseEnv(w), CLAUDE_PLUGIN_ROOT: dirs.없음 } });
+  assert.deepEqual([quiet.status, quiet.stdout, quiet.stderr], [0, '', ''], 'guard.sh가 없으면 셸이 아무 말도 더하지 않는다');
+  chmodSync(path.join(unreadable, 'hooks', 'guard.sh'), 0o644);
+});
+
+test('a pre-check that dies after it has taken the input blocks the call; one that dies before that leaves it to guard.mjs', () => {
+  const w = world();
+  const { plugin, through } = standIns(w);
+  const text = GUARD_SH.toString('utf8');
+  const start = text.match(/\n_pact_main\(\) \{\n/);
+  const read = text.match(/pact_in \|\| pact_end=\$\?\n(?= *if \[ "\$pact_end" = 1 \])/);
+  assert.ok(start && read, 'guard.sh에서 시작하는 자리와 입력을 읽는 자리를 찾아야 한다');
+  const put = (found, line) => plugin(`${text.slice(0, found.index + found[0].length)}${line}\n${text.slice(found.index + found[0].length)}`);
+  for (const dies of [': $((1/0))', 'return 5', 'exit 0', 'exit 1']) {
+    const before = put(start, dies);
+    const after = put(read, dies);
+    for (const shell of SHELLS) {
+      assert.equal(through(before, IDLE_CALL, shell), 'guard.mjs', `${shell}: 시작하자마자 '${dies}'`);
+      for (const raw of [PACT_CALL, IDLE_CALL]) assert.equal(through(after, raw, shell), capsItsRead(shell) ? 2 : 'guard.mjs', `${shell}: 읽은 뒤 '${dies}'`);
+    }
+  }
+});
+
+test('when guard.mjs is missing or unreadable the pre-check decides nothing — node fails as it did before', () => {
+  const w = world();
+  const { plugin } = standIns(w);
+  const missing = plugin(GUARD_SH, { mjs: false });
+  const unreadable = plugin(GUARD_SH);
+  chmodSync(path.join(unreadable, 'hooks', 'guard.mjs'), 0);
+  for (const dir of process.getuid() ? [missing, unreadable] : [missing]) {
+    const opts = { input: IDLE_CALL, encoding: 'utf8', cwd: w.root, env: { ...baseEnv(w), CLAUDE_PLUGIN_ROOT: dir } };
+    const direct = spawnSync(process.execPath, [path.join(dir, 'hooks', 'guard.mjs')], opts);
+    const line = spawnSync('sh', ['-c', HOOK_COMMAND], opts);
+    assert.notEqual(direct.status, 0);
+    assert.equal(line.status, direct.status, line.stderr);
+    assert.equal(line.stdout, direct.stdout);
+  }
+  chmodSync(path.join(unreadable, 'hooks', 'guard.mjs'), 0o644);
 });
 
 test('a call that has nothing to do with pact is answered without starting node; one that does needs node', () => {

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readdirSync, readFileSync, rmSync, existsSync, cpSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync, rmSync, existsSync, cpSync, chmodSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -638,4 +638,97 @@ test('a checkout with core.autocrlf=true still gets a guard.sh the shell can run
   assert.equal(crInSh, false, 'guard.sh must stay LF');
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /"deny"/);
+});
+
+const GUARD_SH = readFileSync(path.join(PLUGIN, 'hooks', 'guard.sh'));
+const SHELLS = ['sh', '/bin/bash', '/bin/zsh', '/bin/dash'].filter((sh) => sh === 'sh' || existsSync(sh));
+const WRITE = JSON.stringify(main('Write', { file_path: '/proj/src/a.js', content: 'x'.repeat(400) }));
+
+function standIns() {
+  const root = mkdtempSync(path.join(tmpdir(), 'tiers-broken-'));
+  const bin = path.join(root, 'bin');
+  mkdirSync(bin);
+  mkdirSync(path.join(root, 'data'));
+  writeFileSync(path.join(bin, 'node'), '#!/bin/sh\n[ -f "$1" ] || exit 1\nprintf \'RAN %s\\n\' "$1"\nexec /bin/cat\n', { mode: 0o755 });
+  const env = { PATH: `${bin}:/usr/bin:/bin`, HOME: root, TIERS_DATA_DIR: path.join(root, 'data') };
+  let n = 0;
+  const plugin = (guard, { js = true } = {}) => {
+    const dir = path.join(root, `plugin-${(n += 1)}`);
+    mkdirSync(path.join(dir, 'hooks'), { recursive: true });
+    if (js) writeFileSync(path.join(dir, 'hooks', 'guard.js'), '');
+    if (guard !== null) writeFileSync(path.join(dir, 'hooks', 'guard.sh'), guard);
+    return dir;
+  };
+  const through = (dir, sh, before = '') => {
+    const r = spawnSync(sh, ['-c', before + commandOf('PreToolUse')], { input: WRITE, encoding: 'utf8', env: { ...env, CLAUDE_PLUGIN_ROOT: dir } });
+    if (r.status === 0 && r.stdout === `RAN ${dir}/hooks/guard.js\n${WRITE}`) return 'guard.js';
+    return r.status === 0 && r.stdout ? 'other output' : r.status;
+  };
+  return { root, plugin, through };
+}
+
+test('hooks.json: a guard.sh that is missing, empty, cut short, CRLF or ends without deciding leaves the call to guard.js', (t) => {
+  const { root, plugin, through } = standIns();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const text = GUARD_SH.toString('latin1');
+  const bytes = (latin1) => Buffer.from(latin1, 'latin1');
+  const whole = {
+    CRLF: bytes(text.replace(/\n/g, '\r\n')), CR: bytes(text.replace(/\n/g, '\r')), 'empty file': '', BOM: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), GUARD_SH]),
+    'CRLF in the first half': bytes(text.slice(0, text.length >> 1).replace(/\n/g, '\r\n') + text.slice(text.length >> 1)), missing: null,
+  };
+  const folder = plugin(null);
+  mkdirSync(path.join(folder, 'hooks', 'guard.sh'));
+  const unreadable = plugin(GUARD_SH);
+  chmodSync(path.join(unreadable, 'hooks', 'guard.sh'), 0);
+  const dirs = { ...Object.fromEntries(Object.entries(whole).map(([name, guard]) => [name, plugin(guard)])), folder, ...(process.getuid() ? { unreadable } : {}) };
+  const ends = [...text].flatMap((ch, i) => (ch === '\n' ? [i + 1] : []));
+  const odd = ['return 0', 'return 1', 'return 126', 'return 127', '(exit 3)', 'false', 'nosuchcmd_zz', 'if then', 'f() {', 'exit 0', 'exit 1', 'exit 2', 'exit 126', 'exit 127'];
+  assert.equal(through(plugin(GUARD_SH), 'sh'), 0, 'an intact guard.sh with delegate off answers by itself');
+  for (const sh of SHELLS) {
+    const near = ['sh', '/bin/dash'].includes(sh) ? [-1, 0, 1] : [0];
+    const cuts = new Set([0, ...ends.flatMap((end) => near.map((k) => end + k))]);
+    if (near.length > 1) for (let cut = GUARD_SH.length - 40; cut < GUARD_SH.length; cut += 1) cuts.add(cut);
+    for (const cut of cuts) {
+      if (cut >= GUARD_SH.length - 1) continue;
+      assert.equal(through(plugin(GUARD_SH.subarray(0, cut)), sh), 'guard.js', `${sh}: guard.sh cut at ${cut} bytes`);
+    }
+    for (const [name, dir] of Object.entries(dirs)) {
+      for (const before of ['', 'set -eu; ']) assert.equal(through(dir, sh, before), 'guard.js', `${sh} ${before}: ${name} guard.sh`);
+    }
+    for (const end of odd) assert.equal(through(plugin(`${end}\n`), sh), 'guard.js', `${sh}: a pre-check ending in '${end}'`);
+    for (const code of [0, 2]) assert.equal(through(plugin(`trap - EXIT\nexit ${code}\n`), sh), code, `${sh}: a pre-check that clears the EXIT trap and exits ${code}`);
+  }
+  const quiet = spawnSync('sh', ['-c', commandOf('PreToolUse')], { input: WRITE, encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: dirs.missing, TIERS_DATA_DIR: path.join(root, 'data'), TIERS_DELEGATE: '' } });
+  assert.deepEqual([quiet.status, quiet.stdout, quiet.stderr], [0, '', ''], 'a missing guard.sh adds no words of the shell\'s own');
+  chmodSync(path.join(unreadable, 'hooks', 'guard.sh'), 0o644);
+});
+
+test('hooks.json: a pre-check that dies on the way still leaves the call to guard.js', (t) => {
+  const { root, plugin, through } = standIns();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const text = GUARD_SH.toString('utf8');
+  const start = text.match(/\n_tiers_main\(\) \{\n/);
+  assert.ok(start, 'guard.sh must have the place where the pre-check starts');
+  const at = start.index + start[0].length;
+  for (const dies of [': $((1/0))', 'return 5', 'exit 0', 'exit 1']) {
+    const dir = plugin(`${text.slice(0, at)}${dies}\n${text.slice(at)}`);
+    for (const sh of SHELLS) assert.equal(through(dir, sh), 'guard.js', `${sh}: '${dies}' at the start`);
+  }
+});
+
+test('hooks.json: when guard.js is missing or unreadable the pre-check decides nothing — node fails as it did before', (t) => {
+  const { root, plugin } = standIns();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const missing = plugin(GUARD_SH, { js: false });
+  const unreadable = plugin(GUARD_SH);
+  chmodSync(path.join(unreadable, 'hooks', 'guard.js'), 0);
+  for (const dir of process.getuid() ? [missing, unreadable] : [missing]) {
+    const opts = { input: WRITE, encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: dir, TIERS_DATA_DIR: path.join(root, 'data'), TIERS_DELEGATE: '' } };
+    const direct = spawnSync('node', [path.join(dir, 'hooks', 'guard.js')], opts);
+    const line = spawnSync('sh', ['-c', commandOf('PreToolUse')], opts);
+    assert.notEqual(direct.status, 0);
+    assert.equal(line.status, direct.status, line.stderr);
+    assert.equal(line.stdout, direct.stdout);
+  }
+  chmodSync(path.join(unreadable, 'hooks', 'guard.js'), 0o644);
 });
