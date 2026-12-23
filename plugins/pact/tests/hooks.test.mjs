@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdi
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { PACT_AGENTS, touchesPact, denyOutput, allowOutput } from '../hooks/guard.mjs';
 import { LOGGED_AGENTS, appendRecord, readRecords, latestWorkerReply, latestVerifierFingerprint } from '../scripts/run-log.mjs';
@@ -1824,7 +1824,7 @@ test('a pre-check that dies after it has taken the input blocks the call; one th
   const { plugin, through } = standIns(w);
   const text = GUARD_SH.toString('utf8');
   const start = text.match(/\n_pact_main\(\) \{\n/);
-  const read = text.match(/pact_in \|\| pact_end=\$\?\n(?= *if \[ "\$pact_end" = 1 \])/);
+  const read = text.match(/pact_in \|\| pact_end=\$\?(?:; :)?\n(?= *if \[ "\$pact_end" = 1 \])/);
   assert.ok(start && read, 'guard.sh에서 시작하는 자리와 입력을 읽는 자리를 찾아야 한다');
   const put = (found, line) => plugin(`${text.slice(0, found.index + found[0].length)}${line}\n${text.slice(found.index + found[0].length)}`);
   for (const dies of [': $((1/0))', 'return 5', 'exit 0', 'exit 1']) {
@@ -1835,6 +1835,45 @@ test('a pre-check that dies after it has taken the input blocks the call; one th
       for (const raw of [PACT_CALL, IDLE_CALL]) assert.equal(through(after, raw, shell), capsItsRead(shell) ? 2 : 'guard.mjs', `${shell}: 읽은 뒤 '${dies}'`);
     }
   }
+});
+
+test('a guard.sh with a CR at the end of any one line, or of any two, still hands guard.mjs the whole input or blocks the call', async () => {
+  const w = world();
+  const { plugin } = standIns(w);
+  const big = PACT_CALL.replace('spec.md', `spec.md # ${'x'.repeat(70000)}`);
+  writeFileSync(path.join(w.root, 'in-small'), PACT_CALL);
+  writeFileSync(path.join(w.root, 'in-big'), big);
+  const lines = GUARD_SH.toString('latin1').split('\n').slice(0, -1);
+  const withCr = (at) => Buffer.from(lines.map((line, i) => `${line}${at.includes(i) ? '\r' : ''}\n`).join(''), 'latin1');
+  const names = new Map();
+  for (let i = 0; i < lines.length; i += 1) names.set(path.basename(plugin(withCr([i]))), `${i + 1}째 줄`);
+  for (let i = 0; i < lines.length; i += 1) {
+    for (let j = i + 1; j < lines.length; j += 1) names.set(path.basename(plugin(withCr([i, j]))), `${i + 1} · ${j + 1}째 줄`);
+  }
+  const driver = `cr=$(printf '\\r')
+n=1
+while [ "$n" -le "$LAST" ]; do
+  d=$ROOT/plugin-$n
+  for k in $KINDS; do
+    out=$(CLAUDE_PLUGIN_ROOT=$d "$TRY_SH" -c "$LINE" < "$ROOT/in-$k" 2>/dev/null)
+    rc=$?
+    want="RAN $d/hooks/guard.mjs
+$(cat "$ROOT/in-$k")"
+    if [ "$rc" = 2 ]; then echo "plugin-$n $k ok"
+    elif [ "$rc" = 0 ] && { [ "$out" = "$want" ] || [ "$out" = "$want$cr" ]; }; then echo "plugin-$n $k ok"
+    else echo "plugin-$n $k $rc"; fi
+  done
+  n=$((n + 1))
+done`;
+  const env = { PATH: `${path.join(w.root, 'stand-in-bin')}:/usr/bin:/bin`, HOME: w.home, CLAUDE_PLUGIN_DATA: w.data, ROOT: w.root, LINE: HOOK_COMMAND };
+  const drive = (shell, last, kinds) => new Promise((resolve, reject) => {
+    execFile('/bin/sh', ['-c', driver], { cwd: w.root, env: { ...env, TRY_SH: shell === 'sh' ? '/bin/sh' : shell, LAST: String(last), KINDS: kinds }, maxBuffer: 1 << 24 },
+      (err, stdout) => (err ? reject(err) : resolve(stdout.trim().split('\n').map((row) => [shell, ...row.split(' ')]))));
+  });
+  const rows = (await Promise.all([drive('sh', names.size, 'small'), drive('sh', lines.length, 'big'), ...SHELLS.filter((shell) => shell !== 'sh').map((shell) => drive(shell, lines.length, 'small big'))])).flat();
+  assert.equal(rows.length, names.size + lines.length + (SHELLS.length - 1) * lines.length * 2, '모든 꼴이 돌아야 한다');
+  const leaks = rows.filter(([, , , how]) => how !== 'ok').map(([shell, name, kind, how]) => `${shell}: ${names.get(name)} · ${kind} 입력 → ${how}`);
+  assert.deepEqual(leaks, [], 'CR이 든 guard.sh가 pact 호출을 guard.mjs에 온전히 넘기지 않았다');
 });
 
 test('when guard.mjs is missing or unreadable the pre-check decides nothing — node fails as it did before', () => {
