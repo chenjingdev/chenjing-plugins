@@ -12,6 +12,7 @@ tiers_off() { :
     ?*) return 1 ;;
   esac
   tiers_dir=${TIERS_DATA_DIR:-${CLAUDE_PLUGIN_DATA-}}; :
+  test "${#tiers_dir}" -le 512 || return 1; :
   case $tiers_dir in
     /*) ;;
     *) return 1 ;;
@@ -19,7 +20,6 @@ tiers_off() { :
   case $tiers_dir in
     *..*|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._\ -]*) return 1 ;;
   esac
-  test "${#tiers_dir}" -le 512 || return 1; :
   test -e "$tiers_dir/delegate.json" || return 0; :
   test -f "$tiers_dir/delegate.json" || return 1; :
   case ${BASH_VERSION:+b}${ZSH_VERSION:+z} in
