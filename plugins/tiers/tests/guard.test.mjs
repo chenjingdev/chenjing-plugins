@@ -758,6 +758,7 @@ test('hooks.json: a guard.sh with a CR at the end of any one line, or of any two
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path.join(root, 'data', 'delegate.json'), '{"enabled":true}');
   writeFileSync(path.join(root, 'input'), WRITE);
+  mkdirSync(path.join(root, 'folder', 'delegate.json'), { recursive: true });
   writeFileSync(path.join(root, 'bin', 'node'), '#!/bin/sh\n[ -f "$1" ] || exit 1\nprintf \'RAN %s LC_ALL=%s\\n\' "$1" "${LC_ALL-unset}"\nexec /bin/cat\n', { mode: 0o755 });
   const lines = GUARD_SH.toString('latin1').split('\n').slice(0, -1);
   const withCr = (at) => Buffer.from(lines.map((line, i) => `${line}${at.includes(i) ? '\r' : ''}\n`).join(''), 'latin1');
@@ -771,16 +772,20 @@ test('hooks.json: a guard.sh with a CR at the end of any one line, or of any two
   assert.equal(names.size, lines.length * (lines.length + 1) / 2);
   const driver = `body=$(cat "$ROOT/input")
 for d in "$ROOT"/plugin-*; do
-  out=$(CLAUDE_PLUGIN_ROOT=$d LC_ALL=ko_KR.UTF-8 "$TRY_SH" -c "$LINE" < "$ROOT/input" 2>/dev/null)
-  rc=$?
-  if [ "$rc" = 0 ] && [ "$out" = "RAN $d/hooks/guard.js LC_ALL=ko_KR.UTF-8
-$body" ]; then how=guard.js; else how=$rc; fi
+  how=guard.js
+  for k in file env folder; do
+    out=$(case $k in (env) TIERS_DATA_DIR=$ROOT/none; TIERS_DELEGATE=on; export TIERS_DELEGATE ;; (folder) TIERS_DATA_DIR=$ROOT/folder ;; esac
+      CLAUDE_PLUGIN_ROOT=$d LC_ALL=ko_KR.UTF-8 "$TRY_SH" -c "$LINE" < "$ROOT/input" 2>/dev/null)
+    rc=$?
+    [ "$rc" = 0 ] && [ "$out" = "RAN $d/hooks/guard.js LC_ALL=ko_KR.UTF-8
+$body" ] || how=$how/$k:$rc
+  done
   case " $SINGLES " in
     *" \${d##*/} "*)
       out=$(unset LC_ALL; CLAUDE_PLUGIN_ROOT=$d "$TRY_SH" -c "$LINE" < "$ROOT/input" 2>/dev/null)
       rc=$?
       [ "$rc" = 0 ] && [ "$out" = "RAN $d/hooks/guard.js LC_ALL=unset
-$body" ] || how=$how/$rc ;;
+$body" ] || how=$how/unset:$rc ;;
   esac
   echo "\${d##*/} $how"
 done`;
