@@ -755,7 +755,7 @@ test('hooks.json: a pre-check that dies on the way still leaves the call to guar
   }
 });
 
-test('hooks.json: a guard.sh with a CR at the end of any one line, or of any two, still leaves a call it would deny to guard.js', async (t) => {
+test('hooks.json: a guard.sh with a CR at the end of any one line, or of any two, or in place of any one line break, still leaves a call it would deny to guard.js', async (t) => {
   const { root, plugin } = standIns();
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path.join(root, 'data', 'delegate.json'), '{"enabled":true}');
@@ -771,16 +771,24 @@ test('hooks.json: a guard.sh with a CR at the end of any one line, or of any two
     names.set(singles[i], `line ${i + 1}`);
     for (let j = i + 1; j < lines.length; j += 1) names.set(path.basename(plugin(withCr([i, j]))), `lines ${i + 1} and ${j + 1}`);
   }
-  assert.equal(names.size, lines.length * (lines.length + 1) / 2);
+  const joined = lines.map((_, at) => {
+    const dir = path.basename(plugin(Buffer.from(lines.map((line, i) => `${line}${i === at ? '\r' : '\n'}`).join(''), 'latin1')));
+    names.set(dir, `line ${at + 1} ending in a CR and no LF`);
+    return dir;
+  });
+  assert.equal(names.size, lines.length * (lines.length + 1) / 2 + lines.length);
   const driver = `body=$(cat "$ROOT/input")
 for d in "$ROOT"/plugin-*; do
   how=guard.js
+  held=x
+  case " $JOINED " in *" \${d##*/} "*) held=2 ;; esac
   for k in file env folder; do
     out=$(case $k in (env) TIERS_DATA_DIR=$ROOT/none; TIERS_DELEGATE=on; export TIERS_DELEGATE ;; (folder) TIERS_DATA_DIR=$ROOT/folder ;; esac
       CLAUDE_PLUGIN_ROOT=$d LC_ALL=ko_KR.UTF-8 "$TRY_SH" -c "$LINE" < "$ROOT/input" 2>/dev/null)
     rc=$?
     [ "$rc" = 0 ] && [ "$out" = "RAN $d/hooks/guard.js LC_ALL=ko_KR.UTF-8
-$body" ] || how=$how/$k:$rc
+$body" ] || [ "$rc" = "$held" ] || case $held$rc$out in ("20RAN $d/hooks/guard.js LC_ALL="*"
+$body") ;; (*) how=$how/$k:$rc ;; esac
   done
   case " $SINGLES " in
     *" \${d##*/} "*)
@@ -791,7 +799,7 @@ $body" ] || how=$how/unset:$rc ;;
   esac
   echo "\${d##*/} $how"
 done`;
-  const env = { PATH: `${path.join(root, 'bin')}:/usr/bin:/bin`, HOME: root, TIERS_DATA_DIR: path.join(root, 'data'), ROOT: root, LINE: commandOf('PreToolUse'), SINGLES: singles.join(' ') };
+  const env = { PATH: `${path.join(root, 'bin')}:/usr/bin:/bin`, HOME: root, TIERS_DATA_DIR: path.join(root, 'data'), ROOT: root, LINE: commandOf('PreToolUse'), SINGLES: singles.join(' '), JOINED: joined.join(' ') };
   const runs = await Promise.all(SHELLS.map((sh) => new Promise((resolve, reject) => {
     execFile('/bin/sh', ['-c', driver], { env: { ...env, TRY_SH: sh === 'sh' ? '/bin/sh' : sh }, maxBuffer: 1 << 24 }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
   })));
